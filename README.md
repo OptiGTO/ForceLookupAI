@@ -8,6 +8,14 @@ Built in pure native **Swift + AppKit + SwiftUI** (no Electron, no Xcode require
 
 ---
 
+## Demo
+
+[![ForceLookupAI Demo](docs/demo-preview.png)](https://github.com/OptiGTO/ForceLookupAI/releases/download/v0.1.0/ForceLookupAI-demo.mp4)
+
+> **[▶ Watch full HD demo video (MP4, 1:30)](https://github.com/OptiGTO/ForceLookupAI/releases/download/v0.1.0/ForceLookupAI-demo.mp4)**
+
+---
+
 ## Features
 
 - **Universal Force Click Detection (`CGEventTap`)**

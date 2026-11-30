@@ -8,6 +8,14 @@ Xcode 없이 Swift Command Line Tools만으로 빌드되는 순수 **Swift + App
 
 ---
 
+## 시연 영상 (Demo)
+
+[![ForceLookupAI 시연 영상](docs/demo-preview.png)](https://github.com/OptiGTO/ForceLookupAI/releases/download/v0.1.0/ForceLookupAI-demo.mp4)
+
+> **[▶ 전체 HD 시연 영상 보기 (MP4, 1분 30초)](https://github.com/OptiGTO/ForceLookupAI/releases/download/v0.1.0/ForceLookupAI-demo.mp4)**
+
+---
+
 ## 주요 기능
 
 - **전역 Force Click 감지 (`CGEventTap`)**
