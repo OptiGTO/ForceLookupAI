@@ -170,7 +170,7 @@ public enum ProviderTemplate: String, CaseIterable, Identifiable, Sendable {
                     "--print-timeout", "45s",
                     "-p", "{{prompt}}"
                 ],
-                model: "",
+                model: "gemini-4-hydrogen-low",
                 modelFlag: "--model",
                 inputMode: .argTemplate,
                 outputParser: .agyStreamJson,
@@ -197,7 +197,7 @@ public enum ProviderTemplate: String, CaseIterable, Identifiable, Sendable {
                     "--effort", "low",
                     "{{prompt}}"
                 ],
-                model: "",
+                model: "haiku",
                 modelFlag: "--model",
                 inputMode: .argTemplate,
                 outputParser: .claudeStreamJson,
@@ -218,11 +218,12 @@ public enum ProviderTemplate: String, CaseIterable, Identifiable, Sendable {
                     "--json",
                     "--ephemeral",
                     "--skip-git-repo-check",
+                    "--ignore-user-config",
                     "-s", "read-only",
                     "-c", "model_reasoning_effort=\"low\"",
                     "-"
                 ],
-                model: "",
+                model: "gpt-6-luna",
                 modelFlag: "-m",
                 inputMode: .stdin,
                 outputParser: .codexJsonl,
