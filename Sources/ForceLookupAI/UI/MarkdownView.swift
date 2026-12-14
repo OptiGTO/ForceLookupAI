@@ -1,152 +1,133 @@
 import SwiftUI
 
-struct MarkdownBlock: Identifiable {
-    enum Kind {
-        case text(String)
-        case code(language: String, content: String)
-    }
-    let id = UUID()
-    let kind: Kind
-}
+private typealias BlockState = SwiftUI.State<[MarkdownBlock]>
 
-public struct MarkdownView: View {
+public struct MarkdownView: View, Equatable {
     public let markdown: String
+    let language: AppLanguage
+    @BlockState private var blocks = []
 
-    public init(_ markdown: String) {
+    public init(_ markdown: String, language: AppLanguage = .en) {
         self.markdown = markdown
+        self.language = language
+    }
+
+    public static func == (lhs: MarkdownView, rhs: MarkdownView) -> Bool {
+        lhs.markdown == rhs.markdown && lhs.language == rhs.language
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(parseBlocks(markdown)) { block in
-                switch block.kind {
-                case .text(let content):
-                    renderTextBlock(content)
-                case .code(let lang, let code):
-                    VStack(alignment: .leading, spacing: 4) {
-                        if !lang.isEmpty {
-                            HStack {
-                                Text(lang)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(code, forType: .string)
-                                } label: {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.caption2)
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
-                                .help("Copy code")
-                            }
-                        }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            Text(code)
-                                .font(.system(size: 12, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .padding(8)
-                    .background(Color.primary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
+            ForEach(blocks) { block in
+                MarkdownBlockView(block: block, language: language).equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: markdown) {
+            let parsed = await Self.render(markdown)
+            guard !Task.isCancelled else { return }
+            blocks = parsed
+        }
     }
 
-    @ViewBuilder
-    private func renderTextBlock(_ text: String) -> some View {
-        let lines = text.components(separatedBy: .newlines)
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty {
-                    Spacer().frame(height: 2)
-                } else if trimmed.hasPrefix("### ") {
-                    inlineMarkdownText(String(trimmed.dropFirst(4)))
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .padding(.top, 2)
-                } else if trimmed.hasPrefix("## ") {
-                    inlineMarkdownText(String(trimmed.dropFirst(3)))
-                        .font(.system(size: 14.5, weight: .bold))
-                        .padding(.top, 4)
-                } else if trimmed.hasPrefix("# ") {
-                    inlineMarkdownText(String(trimmed.dropFirst(2)))
-                        .font(.system(size: 15.5, weight: .bold))
-                        .padding(.top, 4)
-                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("•")
-                            .foregroundStyle(.secondary)
-                        inlineMarkdownText(String(trimmed.dropFirst(2)))
-                            .font(.system(size: 13))
-                    }
-                } else {
-                    inlineMarkdownText(line)
-                        .font(.system(size: 13))
-                }
+    nonisolated private static func render(_ source: String) async -> [MarkdownBlock] {
+        MarkdownDocument.parse(source)
+    }
+}
+
+private struct MarkdownBlockView: View, Equatable {
+    let block: MarkdownBlock
+    let language: AppLanguage
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if block.depth > 0 {
+                Text(verbatim: block.marker ?? "")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 14, alignment: .trailing)
             }
+            content
+        }
+        .padding(.leading, CGFloat(max(0, block.depth - 1)) * 15)
+        .padding(.leading, block.quoted ? 12 : 0)
+        .overlay(alignment: .leading) {
+            if block.quoted { Capsule().fill(Color.accentColor.opacity(0.55)).frame(width: 3) }
         }
         .textSelection(.enabled)
     }
 
-    private func inlineMarkdownText(_ raw: String) -> Text {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let attributed = try? AttributedString(markdown: raw, options: options) {
-            return Text(attributed)
+    @ViewBuilder private var content: some View {
+        switch block.kind {
+        case .rule:
+            Divider().padding(.vertical, 3)
+        case .heading(let level):
+            FormulaText(block.text, language: language)
+                .font(.system(size: level == 1 ? 18 : level == 2 ? 16 : 14.5, weight: .bold))
+                .padding(.top, 3)
+                .fixedSize(horizontal: false, vertical: true)
+        case .paragraph:
+            FormulaText(block.text, language: language)
+                .font(.system(size: 14))
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+        case .code(let label):
+            codeBlock(label)
+        case .table:
+            table
         }
-        return Text(raw)
     }
 
-    private func parseBlocks(_ input: String) -> [MarkdownBlock] {
-        var blocks: [MarkdownBlock] = []
-        let lines = input.components(separatedBy: .newlines)
-        var inCode = false
-        var codeLang = ""
-        var currentLines: [String] = []
-
-        func flushText() {
-            let joined = currentLines.joined(separator: "\n")
-            if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                blocks.append(MarkdownBlock(kind: .text(joined)))
+    private func codeBlock(_ label: String) -> some View {
+        let code = String(block.text.characters)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(verbatim: label.isEmpty ? language.t("Code", "코드") : label)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                CopyAnswerButton(title: language.t("Copy code", "코드 복사"), text: { code })
             }
-            currentLines.removeAll()
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(verbatim: code)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .fixedSize()
+                    .padding(.bottom, 5)
+            }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+    }
 
-        func flushCode() {
-            let joined = currentLines.joined(separator: "\n")
-            blocks.append(MarkdownBlock(kind: .code(language: codeLang, content: joined)))
-            currentLines.removeAll()
-            codeLang = ""
-        }
-
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                if inCode {
-                    flushCode()
-                    inCode = false
-                } else {
-                    flushText()
-                    codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                    inCode = true
+    private var table: some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                ForEach(block.rows.indices, id: \.self) { row in
+                    GridRow(alignment: .top) {
+                        ForEach(block.rows[row].indices, id: \.self) { col in
+                            FormulaText(block.rows[row][col], language: language)
+                                .font(.system(size: 13, weight: row == 0 ? .semibold : .regular))
+                                .frame(maxWidth: 240, alignment: alignment(col))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                        }
+                    }
+                    .background(Color.primary.opacity(row == 0 ? 0.09 : row.isMultiple(of: 2) ? 0.035 : 0))
                 }
-            } else {
-                currentLines.append(line)
             }
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.12)))
+            .padding(.bottom, 4)
         }
+    }
 
-        if inCode {
-            flushCode()
-        } else {
-            flushText()
+    private func alignment(_ column: Int) -> Alignment {
+        switch block.alignments[column] {
+        case .right: return .trailing
+        case .center: return .center
+        default: return .leading
         }
-        return blocks
     }
 }

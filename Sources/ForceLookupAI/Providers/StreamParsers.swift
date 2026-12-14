@@ -102,18 +102,26 @@ public class LineBufferedJSONParser: StreamOutputParser {
 
     public func feed(_ data: Data) -> [StreamEvent] {
         guard !data.isEmpty else { return [] }
-        buffer.append(data)
+        // Search only the new bytes. Keep just the unfinished line across reads.
         var events: [StreamEvent] = []
-        let newline: UInt8 = 0x0A
-
-        while let idx = buffer.firstIndex(of: newline) {
-            let lineData = buffer[buffer.startIndex..<idx]
-            buffer.removeSubrange(buffer.startIndex...idx)
+        var start = data.startIndex
+        while let newline = data[start...].firstIndex(of: 0x0A) {
+            let part = data[start..<newline]
+            let lineData: Data
+            if buffer.isEmpty {
+                lineData = part
+            } else {
+                buffer.append(part)
+                lineData = buffer
+                buffer = Data()
+            }
             if let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !line.isEmpty {
                 events.append(contentsOf: parseLine(line))
             }
+            start = data.index(after: newline)
         }
+        if start < data.endIndex { buffer.append(data[start...]) }
         return events
     }
 

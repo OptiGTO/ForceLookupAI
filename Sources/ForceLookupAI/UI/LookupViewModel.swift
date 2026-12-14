@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Combine
 
 public struct ChatTurn: Identifiable, Equatable {
     public let id = UUID()
@@ -13,7 +14,10 @@ public struct ChatTurn: Identifiable, Equatable {
 public final class LookupViewModel: ObservableObject {
     @Published public var extracted: ExtractedText?
     @Published public var editableSourceText: String = ""
-    @Published public var isEditingSource: Bool = false
+    @Published public private(set) var isEditingSource = false
+    @Published public var sourceDraft = ""
+    @Published public private(set) var lookupID = UUID()
+    @Published public private(set) var wasStopped = false
     @Published public var scope: LookupScope = .word
     @Published public var selectedActionId: String
     @Published public var selectedProviderId: String
@@ -22,14 +26,12 @@ public final class LookupViewModel: ObservableObject {
     @Published public var statusMessage: String = ""
     @Published public var errorMessage: String?
     @Published public var isStreaming: Bool = false
-    @Published public var isPinned: Bool = false
     @Published public var fromCache: Bool = false
     @Published public var elapsedSeconds: Double = 0
     @Published public var ttftSeconds: Double?
 
     @Published public var followUpInput: String = ""
     @Published public var followUpTurns: [ChatTurn] = []
-    @Published public var copiedFeedback: Bool = false
     @Published public var showFullSource: Bool = false
 
     public let settings: AppSettings
@@ -37,11 +39,11 @@ public final class LookupViewModel: ObservableObject {
     public var onLanguageDidChange: (() -> Void)?
     private let cache = ResponseCache(capacity: 100)
 
+    private var observers = Set<AnyCancellable>()
     private var activeHandle: CLIExecutionHandle?
     private var activeRunID = UUID()
     private var activeSessionId: String?
-    private var elapsedTimer: Timer?
-    private var runStartDate: Date?
+    private(set) var runStartDate: Date?
 
     public init(settings: AppSettings, registry: ProviderRegistry) {
         self.settings = settings
@@ -49,6 +51,16 @@ public final class LookupViewModel: ObservableObject {
         self.selectedActionId = settings.defaultActionId
         self.selectedProviderId = registry.defaultProfile(preferredId: settings.defaultProviderId)?.id
             ?? settings.defaultProviderId
+
+        // Invalidate old answers after a provider or preset is edited in Settings.
+        registry.$profiles.dropFirst().sink { [weak self] _ in
+            self?.cache.clear()
+            self?.objectWillChange.send()
+        }.store(in: &observers)
+        settings.$actionPresets.dropFirst().sink { [weak self] _ in
+            self?.cache.clear()
+            self?.objectWillChange.send()
+        }.store(in: &observers)
     }
 
     public var lang: AppLanguage {
@@ -56,7 +68,8 @@ public final class LookupViewModel: ObservableObject {
     }
 
     public var activeProvider: ProviderProfile? {
-        registry.profile(id: selectedProviderId) ?? registry.defaultProfile(preferredId: settings.defaultProviderId)
+        guard let profile = registry.profile(id: selectedProviderId), profile.enabled else { return nil }
+        return profile
     }
 
     public var currentTargetText: String {
@@ -83,95 +96,122 @@ public final class LookupViewModel: ObservableObject {
         // Re-run current lookup immediately in the newly selected language if text is present
         let target = currentTargetText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !target.isEmpty && !isEditingSource {
-            followUpTurns = []
-            activeSessionId = nil
             runPrimaryLookup(ignoreCache: false)
         }
     }
 
-    public func startLookup(extracted: ExtractedText) {
+    public var canSubmitSource: Bool {
+        !sourceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var canFollowUp: Bool {
+        !isEditingSource && !responseText.isEmpty && errorMessage == nil && activeProvider != nil
+    }
+
+    public var canSendFollowUp: Bool {
+        canFollowUp && !isStreaming && !followUpInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func prepareLookup(_ item: ExtractedText) {
         cancelCurrent()
-        self.extracted = extracted
-        self.followUpTurns = []
-        self.activeSessionId = nil
-        self.isEditingSource = false
+        extracted = item
+        scope = item.selectedText == nil && item.word != nil ? .word : .sentence
+        editableSourceText = item.targetText(for: scope)
+        sourceDraft = ""
+        isEditingSource = false
+        showFullSource = false
+        followUpInput = ""
+        followUpTurns = []
+        activeSessionId = nil
+        selectedActionId = settings.actionPreset(id: settings.defaultActionId).id
+        selectedProviderId = registry.defaultProfile(preferredId: settings.defaultProviderId)?.id ?? settings.defaultProviderId
+    }
 
-        if extracted.selectedText != nil {
-            self.scope = .sentence
-        } else if extracted.word != nil {
-            self.scope = .word
-        } else {
-            self.scope = .sentence
-        }
-
-        self.editableSourceText = extracted.targetText(for: self.scope)
-        self.selectedActionId = settings.defaultActionId
-        if registry.profile(id: selectedProviderId)?.enabled != true {
-            self.selectedProviderId = registry.defaultProfile(preferredId: settings.defaultProviderId)?.id ?? selectedProviderId
-        }
-
+    public func startLookup(extracted: ExtractedText) {
+        prepareLookup(extracted)
         runPrimaryLookup(ignoreCache: false)
     }
 
     public func startManualPrompt(initialText: String = "") {
-        cancelCurrent()
-        let item = ExtractedText(
-            word: nil,
-            sentence: initialText,
-            selectedText: initialText.isEmpty ? nil : initialText,
-            sourceAppName: nil,
-            sourceBundleId: nil,
-            method: .manual
-        )
-        self.extracted = item
-        self.editableSourceText = initialText
-        self.isEditingSource = initialText.isEmpty
-        self.followUpTurns = []
-        self.activeSessionId = nil
-        self.responseText = ""
-        self.errorMessage = nil
-        self.statusMessage = initialText.isEmpty
-            ? lang.t("Type text and press Enter to run", "텍스트를 입력하고 Enter를 누르세요")
-            : ""
-        if !initialText.isEmpty {
+        let text = initialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        prepareLookup(ExtractedText(
+            word: nil, sentence: text, selectedText: text.isEmpty ? nil : text,
+            sourceAppName: nil, sourceBundleId: nil, method: .manual
+        ))
+        if !text.isEmpty {
             runPrimaryLookup(ignoreCache: false)
+            return
         }
+        lookupID = UUID()
+        isEditingSource = true
+        responseText = ""
+        fromCache = false
+        wasStopped = false
+        elapsedSeconds = 0
+        ttftSeconds = nil
+        errorMessage = nil
+        statusMessage = ""
     }
 
     public func switchScope(_ newScope: LookupScope) {
-        guard newScope != scope else { return }
+        guard !isEditingSource, newScope != scope, let extracted else { return }
         scope = newScope
-        if let extracted {
-            editableSourceText = extracted.targetText(for: newScope)
-        }
-        followUpTurns = []
-        activeSessionId = nil
+        editableSourceText = extracted.targetText(for: newScope)
+        showFullSource = false
         runPrimaryLookup(ignoreCache: false)
     }
 
     public func selectAction(_ actionId: String) {
+        guard actionId != selectedActionId, !isEditingSource || currentTargetText.isEmpty else { return }
         selectedActionId = actionId
-        followUpTurns = []
-        activeSessionId = nil
-        runPrimaryLookup(ignoreCache: false)
+        if !isEditingSource { runPrimaryLookup(ignoreCache: false) }
     }
 
     public func selectProvider(_ providerId: String) {
+        guard registry.profile(id: providerId)?.enabled == true, providerId != selectedProviderId,
+              !isEditingSource || currentTargetText.isEmpty else { return }
         selectedProviderId = providerId
-        followUpTurns = []
-        activeSessionId = nil
-        runPrimaryLookup(ignoreCache: false)
+        if !isEditingSource { runPrimaryLookup(ignoreCache: false) }
+    }
+
+    public func beginEditingSource() {
+        guard !isEditingSource else { return }
+        sourceDraft = currentTargetText
+        isEditingSource = true
+    }
+
+    @discardableResult
+    public func discardSourceEdit() -> Bool {
+        guard isEditingSource, !currentTargetText.isEmpty else { return false }
+        isEditingSource = false
+        sourceDraft = ""
+        return true
     }
 
     public func commitEditedSource() {
+        guard isEditingSource, canSubmitSource else { return }
+        let text = sourceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         isEditingSource = false
-        followUpTurns = []
-        activeSessionId = nil
-        runPrimaryLookup(ignoreCache: true)
+        sourceDraft = ""
+        guard text != currentTargetText else { return }
+        editableSourceText = text
+        showFullSource = false
+        runPrimaryLookup(ignoreCache: false)
     }
 
     public func retry() {
+        guard !isEditingSource, !isStreaming else { return }
+        if activeProvider == nil, let fallback = registry.defaultProfile(preferredId: settings.defaultProviderId) {
+            selectedProviderId = fallback.id
+        }
         runPrimaryLookup(ignoreCache: true)
+    }
+
+    public func stopGeneration() {
+        guard isStreaming else { return }
+        cancelCurrent()
+        statusMessage = ""
+        wasStopped = true
     }
 
     public func cancelCurrent() {
@@ -187,6 +227,11 @@ public final class LookupViewModel: ObservableObject {
 
     public func runPrimaryLookup(ignoreCache: Bool) {
         cancelCurrent()
+        lookupID = UUID()
+        wasStopped = false
+        followUpTurns = []
+        followUpInput = ""
+        activeSessionId = nil
 
         let currentLang = settings.language
         let target = currentTargetText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -201,6 +246,10 @@ public final class LookupViewModel: ObservableObject {
         }
 
         guard let provider = activeProvider else {
+            responseText = ""
+            fromCache = false
+            elapsedSeconds = 0
+            statusMessage = ""
             self.errorMessage = currentLang.t(
                 "No enabled CLI provider. Add or enable one in Settings.",
                 "활성화된 CLI 프로바이더가 없습니다. 설정에서 CLI를 추가/활성화하세요."
@@ -253,40 +302,37 @@ public final class LookupViewModel: ObservableObject {
         self.activeRunID = runID
         startTimer()
 
-        self.activeHandle = CLIProcessRunner.run(
+        self.activeHandle = runStreaming(
             profile: provider,
             request: request,
             onEvent: { [weak self] event in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeRunID == runID else { return }
-                    self.handlePrimaryEvent(event)
-                }
+                guard let self, self.activeRunID == runID else { return }
+                self.handlePrimaryEvent(event)
             },
             onComplete: { [weak self] result in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeRunID == runID else { return }
-                    self.stopTimer()
-                    self.isStreaming = false
-                    self.activeHandle = nil
-                    switch result {
-                    case .success:
+                guard let self, self.activeRunID == runID else { return }
+                self.stopTimer()
+                self.isStreaming = false
+                self.activeHandle = nil
+                switch result {
+                case .success:
+                    self.statusMessage = ""
+                    let cleaned = self.responseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.isEmpty && self.errorMessage == nil {
+                        self.errorMessage = currentLang.t(
+                            "\(provider.name) returned an empty response.",
+                            "\(provider.name)에서 빈 응답이 반환되었습니다."
+                        )
+                    } else if !cleaned.isEmpty && self.errorMessage == nil,
+                              self.activeProvider == provider, self.settings.actionPreset(id: preset.id) == preset {
+                        self.cache.set(cacheKey, text: cleaned, sessionId: self.activeSessionId)
+                    }
+                case .failure(let error):
+                    if case CLIProcessError.cancelled = error {
+                        self.statusMessage = currentLang.t("Cancelled", "취소됨")
+                    } else {
+                        self.errorMessage = error.localizedDescription
                         self.statusMessage = ""
-                        let cleaned = self.responseText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if cleaned.isEmpty && self.errorMessage == nil {
-                            self.errorMessage = currentLang.t(
-                                "\(provider.name) returned an empty response.",
-                                "\(provider.name)에서 빈 응답이 반환되었습니다."
-                            )
-                        } else if !cleaned.isEmpty {
-                            self.cache.set(cacheKey, text: cleaned, sessionId: self.activeSessionId)
-                        }
-                    case .failure(let error):
-                        if case CLIProcessError.cancelled = error {
-                            self.statusMessage = currentLang.t("Cancelled", "취소됨")
-                        } else {
-                            self.errorMessage = error.localizedDescription
-                            self.statusMessage = ""
-                        }
                     }
                 }
             }
@@ -295,7 +341,8 @@ public final class LookupViewModel: ObservableObject {
 
     public func sendFollowUp() {
         let question = followUpInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty, let provider = activeProvider else { return }
+        guard canSendFollowUp, let provider = activeProvider else { return }
+        wasStopped = false
         followUpInput = ""
         cancelCurrent()
 
@@ -347,50 +394,47 @@ public final class LookupViewModel: ObservableObject {
         )
 
         self.isStreaming = true
+        self.fromCache = false
         self.statusMessage = currentLang.t("\(provider.name) answering...", "\(provider.name) 답변 중...")
         let runID = UUID()
         self.activeRunID = runID
         startTimer()
 
-        self.activeHandle = CLIProcessRunner.run(
+        self.activeHandle = runStreaming(
             profile: provider,
             request: request,
             onEvent: { [weak self] event in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeRunID == runID, self.followUpTurns.indices.contains(turnIndex) else { return }
-                    switch event {
-                    case .delta(let text):
-                        self.statusMessage = ""
-                        self.followUpTurns[turnIndex].answer += text
-                    case .replaceFinal(let text):
-                        self.statusMessage = ""
-                        self.followUpTurns[turnIndex].answer = text
-                    case .sessionId(let sid):
-                        self.activeSessionId = sid
-                    case .status(let msg):
-                        if self.followUpTurns[turnIndex].answer.isEmpty {
-                            self.statusMessage = msg
-                        }
-                    case .error(let msg):
-                        self.followUpTurns[turnIndex].errorMessage = msg
+                guard let self, self.activeRunID == runID, self.followUpTurns.indices.contains(turnIndex) else { return }
+                switch event {
+                case .delta(let text):
+                    if !self.statusMessage.isEmpty { self.statusMessage = "" }
+                    self.followUpTurns[turnIndex].answer += text
+                case .replaceFinal(let text):
+                    if !self.statusMessage.isEmpty { self.statusMessage = "" }
+                    self.followUpTurns[turnIndex].answer = text
+                case .sessionId(let sid):
+                    self.activeSessionId = sid
+                case .status(let msg):
+                    if self.followUpTurns[turnIndex].answer.isEmpty {
+                        self.statusMessage = msg
                     }
+                case .error(let msg):
+                    self.followUpTurns[turnIndex].errorMessage = msg
                 }
             },
             onComplete: { [weak self] result in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeRunID == runID else { return }
-                    self.stopTimer()
-                    self.isStreaming = false
-                    self.activeHandle = nil
-                    self.statusMessage = ""
-                    if self.followUpTurns.indices.contains(turnIndex) {
-                        self.followUpTurns[turnIndex].isStreaming = false
-                        if case .failure(let error) = result {
-                            if case CLIProcessError.cancelled = error {
-                                // ignore
-                            } else {
-                                self.followUpTurns[turnIndex].errorMessage = error.localizedDescription
-                            }
+                guard let self, self.activeRunID == runID else { return }
+                self.stopTimer()
+                self.isStreaming = false
+                self.activeHandle = nil
+                self.statusMessage = ""
+                if self.followUpTurns.indices.contains(turnIndex) {
+                    self.followUpTurns[turnIndex].isStreaming = false
+                    if case .failure(let error) = result {
+                        if case CLIProcessError.cancelled = error {
+                            // ignore
+                        } else {
+                            self.followUpTurns[turnIndex].errorMessage = error.localizedDescription
                         }
                     }
                 }
@@ -398,16 +442,13 @@ public final class LookupViewModel: ObservableObject {
         )
     }
 
-    public func copyFullResult() {
+    public var fullResult: String {
         var chunks: [String] = []
         if !responseText.isEmpty { chunks.append(responseText) }
         for turn in followUpTurns where !turn.answer.isEmpty {
             chunks.append("Q: \(turn.question)\n\(turn.answer)")
         }
-        let text = chunks.joined(separator: "\n\n---\n\n")
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        return chunks.joined(separator: "\n\n---\n\n")
     }
 
     private func handlePrimaryEvent(_ event: StreamEvent) {
@@ -416,13 +457,13 @@ public final class LookupViewModel: ObservableObject {
             if ttftSeconds == nil, let start = runStartDate {
                 ttftSeconds = Date().timeIntervalSince(start)
             }
-            statusMessage = ""
+            if !statusMessage.isEmpty { statusMessage = "" }
             responseText += text
         case .replaceFinal(let text):
             if ttftSeconds == nil, let start = runStartDate {
                 ttftSeconds = Date().timeIntervalSince(start)
             }
-            statusMessage = ""
+            if !statusMessage.isEmpty { statusMessage = "" }
             responseText = text
         case .sessionId(let sid):
             activeSessionId = sid
@@ -435,23 +476,29 @@ public final class LookupViewModel: ObservableObject {
         }
     }
 
+    private func runStreaming(
+        profile: ProviderProfile,
+        request: PromptRequest,
+        onEvent: @escaping @MainActor @Sendable (StreamEvent) -> Void,
+        onComplete: @escaping @MainActor @Sendable (Result<Void, Error>) -> Void
+    ) -> CLIExecutionHandle {
+        let delivery = StreamDelivery(onEvent: onEvent, onComplete: onComplete)
+        return CLIProcessRunner.run(
+            profile: profile,
+            request: request,
+            onEvent: { delivery.receive($0) },
+            onComplete: { delivery.finish($0) }
+        )
+    }
+
     private func startTimer() {
-        stopTimer()
-        let start = Date()
-        runStartDate = start
-        elapsedTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, let s = self.runStartDate else { return }
-                self.elapsedSeconds = Date().timeIntervalSince(s)
-            }
-        }
+        runStartDate = Date()
     }
 
     private func stopTimer() {
-        elapsedTimer?.invalidate()
-        elapsedTimer = nil
         if let start = runStartDate {
             elapsedSeconds = Date().timeIntervalSince(start)
+            runStartDate = nil
         }
     }
 }

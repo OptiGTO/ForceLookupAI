@@ -4,36 +4,49 @@ import Cocoa
 @MainActor
 public final class DiagnosticLogStore: ObservableObject {
     @Published public var entries: [String] = []
-    @Published public var isRecording: Bool = true
+    @Published public var isRecording: Bool = false
     @Published public var tapRunning: Bool = false
 
-    private static let logFileURL = ProviderRegistry.configDirectoryURL.appendingPathComponent("debug.log")
-
-    public func append(_ message: String) {
+    private let formatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+    private let diskQueue = DispatchQueue(label: "ForceLookupAI.diagnostics", qos: .utility)
+    private let logFileURL = ProviderRegistry.configDirectoryURL.appendingPathComponent("debug.log")
+
+    // Keep input events and extracted content in the live, bounded log only.
+    public func recordEvent(_ message: @autoclosure () -> String) {
+        guard isRecording else { return }
+        _ = insert(message())
+    }
+
+    private func insert(_ message: String) -> String {
         let line = "[\(formatter.string(from: Date()))] \(message)"
         entries.insert(line, at: 0)
-        if entries.count > 100 {
-            entries.removeLast(entries.count - 100)
+        if entries.count > 100 { entries.removeLast(entries.count - 100) }
+        return line
+    }
+
+    public func append(_ message: String) {
+        let line = insert(message)
+        diskQueue.async { [logFileURL] in
+            let data = Data((line + "\n").utf8)
+            if let fh = try? FileHandle(forWritingTo: logFileURL) {
+                defer { try? fh.close() }
+                guard (try? fh.seekToEnd()) != nil else { return }
+                try? fh.write(contentsOf: data)
+            } else {
+                try? FileManager.default.createDirectory(at: logFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: logFileURL, options: .withoutOverwriting)
+            }
         }
-        appendToDisk(line)
     }
 
     public func clear() {
         entries.removeAll()
-        try? "".write(to: Self.logFileURL, atomically: true, encoding: .utf8)
-    }
-
-    private func appendToDisk(_ line: String) {
-        try? FileManager.default.createDirectory(at: ProviderRegistry.configDirectoryURL, withIntermediateDirectories: true)
-        let data = Data((line + "\n").utf8)
-        if let fh = try? FileHandle(forWritingTo: Self.logFileURL) {
-            fh.seekToEndOfFile()
-            fh.write(data)
-            try? fh.close()
-        } else {
-            try? data.write(to: Self.logFileURL)
+        diskQueue.async { [logFileURL] in
+            try? Data().write(to: logFileURL, options: .atomic)
         }
     }
 }
@@ -252,8 +265,8 @@ private struct GeneralSettingsTab: View {
                         Text(lang.t("Accessibility — Required", "손쉬운 사용 (Accessibility) — 필수"))
                             .fontWeight(.medium)
                         Text(lang.t(
-                            "After rebuilding, remove ForceLookupAI with '-' in Accessibility settings and re-add it via '+' or drag-and-drop.",
-                            "재빌드 후에는 목록에서 ForceLookupAI를 '-'로 삭제한 뒤 '+' 또는 드래그로 다시 추가하세요."
+                            "Enable only the installed app in Applications. Detection pauses in System Settings. Quit the app before removing its permission.",
+                            "응용 프로그램 폴더의 설치본만 허용하세요. 시스템 설정을 사용하는 동안 감지가 중지됩니다. 권한을 삭제하려면 앱을 먼저 종료하세요."
                         ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -359,11 +372,18 @@ private struct GeneralSettingsTab: View {
             }
 
             Section(lang.t("Defaults & Shortcuts", "기본 동작 및 단축키")) {
-                Picker(lang.t("Default CLI Provider", "기본 CLI 프로바이더"), selection: $settings.defaultProviderId) {
+                Picker(lang.t("Default CLI Provider", "기본 CLI 프로바이더"), selection: Binding(
+                    get: { registry.defaultProfile(preferredId: settings.defaultProviderId)?.id ?? "" },
+                    set: { settings.defaultProviderId = $0 }
+                )) {
+                    if registry.enabledProfiles.isEmpty {
+                        Text(lang.t("No enabled CLI", "활성화된 CLI 없음")).tag("")
+                    }
                     ForEach(registry.enabledProfiles) { p in
                         Text(p.name).tag(p.id)
                     }
                 }
+                .disabled(registry.enabledProfiles.isEmpty)
 
                 Picker(lang.t("Default Action Preset", "기본 액션 프리셋"), selection: $settings.defaultActionId) {
                     ForEach(settings.actionPresets) { preset in
@@ -554,6 +574,7 @@ private struct ProvidersSettingsTab: View {
                         Button(lang.t("Set as Default", "기본으로 지정")) {
                             settings.defaultProviderId = draft.id
                         }
+                        .disabled(!draft.enabled)
                         .controlSize(.small)
                     }
                     Button(lang.t("Test Run", "연결 테스트")) {
@@ -878,8 +899,8 @@ private struct ExtractionDiagnosticTab: View {
                     )
                     Toggle(
                         lang.t(
-                            "Clipboard fallback (temporarily sends Cmd+C and restores pasteboard when AX selection is unavailable)",
-                            "클립보드 폴백 (선택 텍스트가 AX로 안 읽힐 때 임시 Cmd+C 후 원복)"
+                            "Use ⌘C to check the full web/PDF selection or recover unavailable text, then restore the clipboard",
+                            "웹·PDF 전체 선택문 확인 및 추출 실패 시 임시 ⌘C 사용 후 클립보드 복원"
                         ),
                         isOn: $settings.enableClipboardFallback
                     )
@@ -915,8 +936,8 @@ private struct ExtractionDiagnosticTab: View {
                 }
 
                 Text(lang.t(
-                    "With recording enabled, Force Click any word in Safari/Chrome/Notes to inspect pressure events, suppression, and extracted word/sentence.",
-                    "기록을 켠 뒤 Safari/Chrome/메모 등에서 단어 위를 Force Click 해보면 압력 이벤트, 억제 여부, 추출된 단어·문장이 실시간으로 표시됩니다."
+                    "Enable recording to inspect pressure events and extracted text here. Only the latest 100 log entries are kept in memory.",
+                    "기록을 켜면 압력 이벤트와 추출된 텍스트를 여기에서 확인할 수 있습니다. 최근 로그 100건만 메모리에 보관합니다."
                 ))
                 .font(.caption)
                 .foregroundStyle(.secondary)

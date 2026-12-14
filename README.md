@@ -34,7 +34,7 @@ Built in pure native **Swift + AppKit + SwiftUI** (no Electron, no Xcode require
 - **Native macOS Look Up UX & Bilingual (`EN` / `KO`) Switcher**
   - Non-activating frosted-glass `NSPanel` popover (never steals focus from your active app until you click the follow-up input).
   - Instant **`EN` ↔ `KO`** switcher in the popover header, menu bar, and Settings (defaults to **English**; updates both UI and built-in prompt presets).
-  - `[Word | Sentence]` toggle, customizable action presets (`Auto`, `Translate`, `Explain`, `Nuance`, `Code & Tech`), live Markdown streaming, inline follow-up chat, pin, copy, and in-memory LRU cache.
+  - `[Word | Sentence]` toggle, customizable action presets (`Auto`, `Translate`, `Explain`, `Nuance`, `Code & Tech`), live Markdown streaming, inline follow-up chat, persistent window size, copy, and in-memory LRU cache.
 
 ---
 
@@ -45,6 +45,17 @@ Built in pure native **Swift + AppKit + SwiftUI** (no Electron, no Xcode require
 - At least one installed CLI tool (e.g. `claude`, `agy`, `codex`, `opencode`, `ollama`, `gemini`, `llm`, or a custom script)
 
 ---
+
+## Using the lookup window
+
+- Drag a corner or edge, or use the diagonal arrows menu for **Compact**, **Default size**, or **Large**. The app remembers the last size across launches.
+- Click outside the panel or use **×**, **Esc** or **⌘W** to close the lookup. The menu bar app stays running. Immediately after a lookup, ⌘W targets the panel. Typing in another app returns ⌘W to that app. When another app has focus, it also receives Esc.
+- Select several paragraphs on the web or in a PDF and press **⌥⇧Space**, or Force Click the selection. A stage-2 press at the end of a drag checks the selection on mouse-up. Click the character count or disclosure arrow to read the full source.
+- The app checks web and PDF selections before looking up a word. With clipboard access enabled in **Extraction · Diagnostics**, a temporary ⌘C checks for a more complete selection. Image-only scans need OCR.
+- Click the pencil or use **⌘E** to edit. Press **Return** to submit or **Cancel** to keep the previous result. Draft follow-ups while reading and send when the answer is complete.
+- New text preserves your scroll position. Wide tables and code blocks scroll horizontally. The top copy button copies the full answer as Markdown. Code and follow-up answers also have individual copy buttons.
+- Use `$…$` or `\(…\)` for inline math and `$$…$$` or `\[…\]` for display math. SwiftMath renders equations locally with bundled fonts. Long equations scroll horizontally. Code and copied answers retain the original LaTeX.
+- With the window focused, **⌘R** retries the initial response, **⌘.** stops generation and **⇧⌘C** copies the full result.
 
 ## Quick Start
 
@@ -58,7 +69,7 @@ open /Applications/ForceLookupAI.app
 ### Granting macOS Permissions (First Run)
 
 1. Open **System Settings → Privacy & Security → Accessibility** and enable **ForceLookupAI**.
-   - *(Tip: Because `./scripts/bundle.sh` uses ad-hoc signing by default, if you rebuild the app later, remove `ForceLookupAI` with **`-`** and re-add `/Applications/ForceLookupAI.app` with **`+`** — or sign with a persistent local certificate via `SIGN_IDENTITY="YourCert" ./scripts/bundle.sh release`.)*
+   - Enable only the installed copy in Applications. Force Click detection and the global shortcut pause while System Settings is frontmost or another copy is running. Access is checked again when you switch back. If an ad-hoc rebuild needs a new grant, quit the menu bar app before removing its entry and adding the installed copy. Store backups as ZIP archives.
 2. *(Recommended)* If Force Click events aren't received on your macOS version, also add `/Applications/ForceLookupAI.app` under **Privacy & Security → Input Monitoring**.
 3. *(Optional)* Only enable **Screen Recording** if you turn on Vision OCR fallback in Settings.
 
@@ -106,6 +117,8 @@ For CLIs that stream custom JSONL/NDJSON, set `"outputParser": "ndjsonPath"` and
 ---
 
 ## CLI Diagnostics & Testing
+
+Detailed event logging starts off. Turn on **Record Events** in **Extraction · Diagnostics** to inspect pressure events and extracted text in memory. The live log holds the last 100 entries. Startup and trigger configuration messages still go to `~/.config/forcelookup/debug.log`. Older log files are left intact.
 
 ```bash
 # List detected CLI providers and resolved paths

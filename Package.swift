@@ -9,9 +9,13 @@ let package = Package(
     products: [
         .executable(name: "ForceLookupAI", targets: ["ForceLookupAI"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/mgriebling/SwiftMath.git", exact: "1.8.0")
+    ],
     targets: [
         .executableTarget(
             name: "ForceLookupAI",
+            dependencies: ["SwiftMath"],
             path: "Sources/ForceLookupAI",
             linkerSettings: [
                 .linkedFramework("Cocoa"),

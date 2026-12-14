@@ -30,6 +30,7 @@ public struct ForceClickTriggerEvent: Sendable {
     public let cocoaLocation: CGPoint
     public let source: String
     public let timestamp: Date
+    public let selectionOnlyPID: pid_t?
 }
 
 public struct ForceClickDiagnosticEvent: Sendable {
@@ -48,7 +49,6 @@ public final class ForceClickTap {
 
     // Private CoreGraphics gesture HID fields
     private static let kCGEventGestureHIDTypeField = CGEventField(rawValue: 110)
-    private static let kCGEventGesturePhaseField = CGEventField(rawValue: 132)
 
     private let lock = NSLock()
     private var config: ForceClickConfig
@@ -59,6 +59,7 @@ public final class ForceClickTap {
     private var mouseDownLocation: CGPoint?
     private var didDragDuringPress: Bool = false
     private var lastPressureStage: Int = 0
+    private var selectionOnlyPID: pid_t?
     private var lastTriggerTime: TimeInterval = 0
     private var triggeredDuringCurrentPress: Bool = false
 
@@ -75,47 +76,58 @@ public final class ForceClickTap {
 
     public func updateConfig(_ newConfig: ForceClickConfig) {
         lock.lock()
+        let modeChanged = config.suppressNativeLookUp != newConfig.suppressNativeLookUp
         self.config = newConfig
         lock.unlock()
+        // Quartz tap options cannot be changed in place.
+        if modeChanged { stop() }
     }
 
     public var isRunning: Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return eventTap != nil
+        let tap = eventTap
+        lock.unlock()
+        guard let tap else { return false }
+        return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
     }
 
-    @discardableResult
-    public func start() -> Bool {
-        lock.lock()
-        if eventTap != nil {
-            lock.unlock()
-            return true
-        }
-        lock.unlock()
+    static func options(for config: ForceClickConfig) -> CGEventTapOptions {
+        config.suppressNativeLookUp ? .defaultTap : .listenOnly
+    }
 
+    static var eventMask: CGEventMask {
         // Must include bit 29 (kCGEventGesture) because macOS delivers Force Touch / pressure / quickLook
         // through Quartz Gesture events in addition to (or instead of) raw types 33 and 34.
-        let mask: CGEventMask =
-            (CGEventMask(1) << CGEventType.leftMouseDown.rawValue) |
+        return (CGEventMask(1) << CGEventType.leftMouseDown.rawValue) |
             (CGEventMask(1) << CGEventType.leftMouseUp.rawValue) |
             (CGEventMask(1) << CGEventType.leftMouseDragged.rawValue) |
             (CGEventMask(1) << Self.kCGEventGestureRaw) |
             (CGEventMask(1) << Self.kCGEventQuickLookRaw) |
             (CGEventMask(1) << Self.kCGEventPressureRaw)
+    }
+
+    @discardableResult
+    public func start() -> Bool {
+        if isRunning { return true }
+        stop()
+
+        lock.lock()
+        let options = Self.options(for: config)
+        lock.unlock()
+        guard AXTextReader.isAccessibilityTrusted() else { return false }
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { proxy, type, event, userInfo in
+            options: options,
+            eventsOfInterest: Self.eventMask,
+            callback: { _, type, event, userInfo in
                 guard let userInfo else {
                     return Unmanaged.passUnretained(event)
                 }
                 let instance = Unmanaged<ForceClickTap>.fromOpaque(userInfo).takeUnretainedValue()
-                return instance.handleCGEvent(proxy: proxy, type: type, event: event)
+                return instance.handleCGEvent(type: type, event: event)
             },
             userInfo: refcon
         ) else {
@@ -143,6 +155,11 @@ public final class ForceClickTap {
         eventTap = nil
         runLoopSource = nil
         globalPressureMonitor = nil
+        mouseDownLocation = nil
+        selectionOnlyPID = nil
+        didDragDuringPress = false
+        lastPressureStage = 0
+        triggeredDuringCurrentPress = false
         lock.unlock()
 
         if let tap {
@@ -170,58 +187,48 @@ public final class ForceClickTap {
     }
 
     private func handleGlobalNSEvent(_ nsEvent: NSEvent) {
+        guard isRunning else { return }
         lock.lock()
         let cfg = config
         lock.unlock()
 
         guard cfg.enabled else { return }
-        guard modifiersMatch(nsEvent.modifierFlags, mode: cfg.triggerMode) else { return }
-        guard !isExcludedFrontApp(cfg.excludedBundleIDs) else { return }
-
-        let loc = NSEvent.mouseLocation
+        let stage1Hit: Bool
         if nsEvent.type == .pressure {
-            let stage = nsEvent.stage
-            let pressure = nsEvent.pressure
-            let stage2Hit = stage >= 2
-            let stage1DeepHit = cfg.allowStage1PressureTrigger && stage == 1 && pressure >= cfg.pressureThreshold
-            if stage2Hit || stage1DeepHit {
-                let fired = tryFireTrigger(
-                    at: loc,
-                    source: String(format: "NSEvent.pressure(stage=%d, p=%.2f)", stage, pressure),
-                    playHaptic: stage1DeepHit && !stage2Hit
-                )
-                emitDiag(rawType: 34, desc: String(format: "NSEvent.pressure(stage=%d, p=%.2f)", stage, pressure), loc: loc, suppressed: false, triggered: fired)
-            }
-        } else if nsEvent.type == .quickLook {
-            let fired = tryFireTrigger(at: loc, source: "NSEvent.quickLook", playHaptic: false)
-            emitDiag(rawType: 33, desc: "NSEvent.quickLook", loc: loc, suppressed: false, triggered: fired)
+            stage1Hit = cfg.allowStage1PressureTrigger && nsEvent.stage == 1 && nsEvent.pressure >= cfg.pressureThreshold
+            guard stage1Hit || nsEvent.stage >= 2 else { return }
+        } else {
+            guard nsEvent.type == .quickLook else { return }
+            stage1Hit = false
+        }
+        guard modifiersMatch(nsEvent.modifierFlags, mode: cfg.triggerMode),
+              !isExcludedFrontApp(cfg.excludedBundleIDs) else { return }
+
+        let isPressure = nsEvent.type == .pressure
+        dispatchCandidate(rawType: isPressure ? 34 : 33, trigger: true, haptic: stage1Hit, suppress: false) {
+            isPressure
+                ? String(format: "NSEvent.pressure(stage=%d, p=%.2f)", nsEvent.stage, nsEvent.pressure)
+                : "NSEvent.quickLook"
         }
     }
 
-    private func handleCGEvent(
-        proxy: CGEventTapProxy,
+    func handleCGEvent(
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            lock.lock()
-            let tap = eventTap
-            lock.unlock()
-            if let tap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
+            // Never re-enable inside the callback. The app will re-check
+            // permissions and the foreground app before recreating this tap.
             return Unmanaged.passUnretained(event)
         }
-
-        lock.lock()
-        let cfg = config
-        lock.unlock()
-
-        let rawType = type.rawValue
+        guard type.rawValue < 64, Self.eventMask & (CGEventMask(1) << type.rawValue) != 0 else {
+            return Unmanaged.passUnretained(event)
+        }
 
         if type == .leftMouseDown {
             lock.lock()
             mouseDownLocation = event.location
+            selectionOnlyPID = nil
             didDragDuringPress = false
             triggeredDuringCurrentPress = false
             lastPressureStage = 1
@@ -231,9 +238,10 @@ public final class ForceClickTap {
 
         if type == .leftMouseDragged {
             lock.lock()
-            if let down = mouseDownLocation {
-                let dx = event.location.x - down.x
-                let dy = event.location.y - down.y
+            if !didDragDuringPress, let down = mouseDownLocation {
+                let location = event.location
+                let dx = location.x - down.x
+                let dy = location.y - down.y
                 if (dx * dx + dy * dy) > 64.0 { // > 8pt drag threshold
                     didDragDuringPress = true
                 }
@@ -244,143 +252,113 @@ public final class ForceClickTap {
 
         if type == .leftMouseUp {
             lock.lock()
+            let target = selectionOnlyPID
+            selectionOnlyPID = nil
             mouseDownLocation = nil
             didDragDuringPress = false
             lastPressureStage = 0
             triggeredDuringCurrentPress = false
             lock.unlock()
+            if let target, NSWorkspace.shared.frontmostApplication?.processIdentifier == target {
+                dispatchCandidate(rawType: Self.kCGEventPressureRaw, trigger: true, haptic: false,
+                                  suppress: false, selectionOnlyPID: target) { "drag + Force Click" }
+            }
             return Unmanaged.passUnretained(event)
         }
 
-        // Inspect Gesture (29), QuickLook (33), and Pressure (34) events
-        guard rawType == Self.kCGEventGestureRaw
-            || rawType == Self.kCGEventQuickLookRaw
-            || rawType == Self.kCGEventPressureRaw else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let cocoaPoint = NSEvent.mouseLocation
-        var shouldTrigger = false
-        var playHaptic = false
-        var shouldSuppress = false
-        var diagDesc = "cgType=\(rawType)"
-        var isInterestingEvent = false
-
+        // Only pressure, Quick Look and gesture events remain in the tap mask.
+        let rawType = type.rawValue
         let nsEvent = NSEvent(cgEvent: event)
-        let nsType = nsEvent?.type
+        lock.lock()
+        let cfg = config
+        let wasDrag = didDragDuringPress
+        let previousStage = lastPressureStage
+        if let nsEvent, nsEvent.type == .pressure {
+            lastPressureStage = nsEvent.stage
+        }
+        lock.unlock()
 
-        if let nsEvent, nsType == .pressure {
+        // A deliberate stage-2 press at the end of a text drag is delivered
+        // after mouse-up, when the browser/PDF viewer has finalized the selection.
+        if wasDrag, cfg.enabled, previousStage < 2, let nsEvent, nsEvent.type == .pressure,
+           nsEvent.stage >= 2, modifiersMatch(event.flags, mode: cfg.triggerMode),
+           let app = NSWorkspace.shared.frontmostApplication,
+           AXTextReader.isDocumentApp(app.bundleIdentifier),
+           !cfg.excludedBundleIDs.contains(app.bundleIdentifier ?? "") {
+            lock.lock()
+            if !triggeredDuringCurrentPress { selectionOnlyPID = app.processIdentifier }
+            lock.unlock()
+            return cfg.suppressNativeLookUp ? nil : Unmanaged.passUnretained(event)
+        }
+        guard cfg.enabled, !wasDrag, modifiersMatch(event.flags, mode: cfg.triggerMode) else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Only query the front app and format diagnostics for a real candidate.
+        let trigger: Bool
+        let haptic: Bool
+        let describe: () -> String
+        if let nsEvent, nsEvent.type == .pressure {
             let stage = nsEvent.stage
             let pressure = nsEvent.pressure
-            let stageTrans = nsEvent.stageTransition
-            diagDesc = String(format: "pressure(stage=%d, p=%.2f, trans=%.2f)", stage, pressure, stageTrans)
-
-            lock.lock()
-            let enteredStage2 = (stage >= 2 && lastPressureStage < 2)
-            let wasDrag = didDragDuringPress
-            let alreadyFired = triggeredDuringCurrentPress
-            lastPressureStage = stage
-            lock.unlock()
-
-            let deepStage1Hit = cfg.allowStage1PressureTrigger && stage == 1 && pressure >= cfg.pressureThreshold
-
-            if stage >= 2 || pressure >= max(0.55, cfg.pressureThreshold - 0.10) {
-                isInterestingEvent = true
-            }
-
-            if cfg.enabled && !wasDrag && modifiersMatch(event.flags, mode: cfg.triggerMode) {
-                if !isExcludedFrontApp(cfg.excludedBundleIDs) {
-                    if enteredStage2 {
-                        shouldTrigger = true
-                    } else if deepStage1Hit && !alreadyFired {
-                        shouldTrigger = true
-                        playHaptic = true
-                    }
-                    if (stage >= 2 || deepStage1Hit) && cfg.suppressNativeLookUp {
-                        shouldSuppress = true
-                    }
-                }
-            }
-        } else if rawType == Self.kCGEventQuickLookRaw || nsType == .quickLook {
-            isInterestingEvent = true
-            diagDesc = "quickLook(cg=\(rawType))"
-
-            lock.lock()
-            let wasDrag = didDragDuringPress
-            lock.unlock()
-
-            if cfg.enabled && !wasDrag && modifiersMatch(event.flags, mode: cfg.triggerMode) {
-                if !isExcludedFrontApp(cfg.excludedBundleIDs) {
-                    shouldTrigger = true
-                    if cfg.suppressNativeLookUp {
-                        shouldSuppress = true
-                    }
-                }
-            }
-        } else if rawType == Self.kCGEventGestureRaw {
-            let hidType = Self.kCGEventGestureHIDTypeField.map { event.getIntegerValueField($0) } ?? -1
-            let mousePressure = event.getDoubleValueField(.mouseEventPressure)
-
-            if hidType == 32 || mousePressure >= 0.70 {
-                isInterestingEvent = true
-                diagDesc = String(format: "gesture(hid=%lld, p=%.2f)", hidType, mousePressure)
-
-                lock.lock()
-                let wasDrag = didDragDuringPress
-                lock.unlock()
-
-                if hidType == 32 && mousePressure >= Double(cfg.pressureThreshold) && cfg.enabled && !wasDrag
-                    && modifiersMatch(event.flags, mode: cfg.triggerMode)
-                    && !isExcludedFrontApp(cfg.excludedBundleIDs) {
-                    shouldTrigger = true
-                    playHaptic = true
-                    if cfg.suppressNativeLookUp {
-                        shouldSuppress = true
-                    }
-                }
-            }
+            let deepPress = cfg.allowStage1PressureTrigger && stage == 1 && pressure >= cfg.pressureThreshold
+            guard stage >= 2 || deepPress else { return Unmanaged.passUnretained(event) }
+            trigger = deepPress || previousStage < 2
+            haptic = deepPress
+            describe = { String(format: "pressure(stage=%d, p=%.2f, trans=%.2f)", stage, pressure, nsEvent.stageTransition) }
+        } else if rawType == Self.kCGEventQuickLookRaw || nsEvent?.type == .quickLook {
+            trigger = true
+            haptic = false
+            describe = { "quickLook(cg=\(rawType))" }
+        } else if rawType == Self.kCGEventGestureRaw,
+                  let field = Self.kCGEventGestureHIDTypeField,
+                  event.getIntegerValueField(field) == 32,
+                  event.getDoubleValueField(.mouseEventPressure) >= Double(cfg.pressureThreshold) {
+            trigger = true
+            haptic = true
+            describe = { String(format: "gesture(hid=32, p=%.2f)", event.getDoubleValueField(.mouseEventPressure)) }
+        } else {
+            return Unmanaged.passUnretained(event)
         }
 
-        var didActuallyFire = false
-        if shouldTrigger {
-            didActuallyFire = tryFireTrigger(at: cocoaPoint, source: diagDesc, playHaptic: playHaptic)
-        }
-
-        if isInterestingEvent && (didActuallyFire || shouldSuppress) {
-            emitDiag(rawType: rawType, desc: diagDesc, loc: cocoaPoint, suppressed: shouldSuppress, triggered: didActuallyFire)
-        }
-
-        if shouldSuppress {
-            return nil
-        }
-        return Unmanaged.passUnretained(event)
+        guard !isExcludedFrontApp(cfg.excludedBundleIDs) else { return Unmanaged.passUnretained(event) }
+        dispatchCandidate(rawType: rawType, trigger: trigger, haptic: haptic,
+                          suppress: cfg.suppressNativeLookUp, describe: describe)
+        return cfg.suppressNativeLookUp ? nil : Unmanaged.passUnretained(event)
     }
 
-    private func tryFireTrigger(at cocoaPoint: CGPoint, source: String, playHaptic: Bool) -> Bool {
+    private func dispatchCandidate(rawType: UInt32, trigger: Bool, haptic: Bool, suppress: Bool,
+                                   selectionOnlyPID: pid_t? = nil, describe: () -> String) {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
-        let canFire = !triggeredDuringCurrentPress && (now - lastTriggerTime) > 0.45
+        let canFire = trigger && !didDragDuringPress && !triggeredDuringCurrentPress && (now - lastTriggerTime) > 0.45
         if canFire {
             lastTriggerTime = now
             triggeredDuringCurrentPress = true
         }
         lock.unlock()
 
-        guard canFire else { return false }
+        guard canFire || onDiagnostic != nil else { return }
+        let cocoaPoint = NSEvent.mouseLocation
+        let source = describe()
+        if onDiagnostic != nil {
+            emitDiag(rawType: rawType, desc: source, loc: cocoaPoint, suppressed: suppress, triggered: canFire)
+        }
+        guard canFire else { return }
 
         let triggerEvent = ForceClickTriggerEvent(
             cocoaLocation: cocoaPoint,
             source: source,
-            timestamp: Date()
+            timestamp: Date(),
+            selectionOnlyPID: selectionOnlyPID
         )
         let callback = onTrigger
         DispatchQueue.main.async {
-            if playHaptic {
+            if haptic {
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
             }
             callback?(triggerEvent)
         }
-        return true
     }
 
     private func emitDiag(rawType: UInt32, desc: String, loc: CGPoint, suppressed: Bool, triggered: Bool) {

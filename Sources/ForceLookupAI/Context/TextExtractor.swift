@@ -8,63 +8,61 @@ public enum TriggerSourceKind: Sendable {
 
 public enum TextExtractor {
     @MainActor
-    public static func extract(
-        trigger: TriggerSourceKind,
-        settings: AppSettings
-    ) async -> ExtractedText? {
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let appName = frontApp?.localizedName
-        let bundleId = frontApp?.bundleIdentifier
-
-        let cursorPoint: CGPoint?
+    public static func extract(trigger: TriggerSourceKind, settings: AppSettings,
+                               selectionOnly: Bool = false) async -> ExtractedText? {
+        let cursor: CGPoint
         let preferSelection: Bool
         switch trigger {
         case .forceClick(let pt):
-            cursorPoint = pt
+            cursor = pt
             preferSelection = false
         case .globalHotkey, .menuBar:
-            cursorPoint = NSEvent.mouseLocation
+            cursor = NSEvent.mouseLocation
             preferSelection = true
         }
 
-        // Tier 0 & Tier 1: Accessibility API (selected text + cursor hit-test)
-        if let axResult = AXTextReader.extract(
-            atCocoaPoint: cursorPoint,
-            preferSelectionOverCursor: preferSelection,
-            enableChromiumAX: settings.enableChromiumAX
-        ), !axResult.isEmpty {
-            return axResult
-        }
+        let info = AXTextReader.inspect(atCocoaPoint: cursor, preferSelection: preferSelection,
+                                        enableChromiumAX: settings.enableChromiumAX)
+        guard !info.isProtected else { return nil }
+        let recentDrag = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDragged) < 12
+        let waitForDocument = info.isDocument && (recentDrag || info.selectedText != nil || preferSelection || selectionOnly)
+        let result = await resolve(info, clipboardEnabled: settings.enableClipboardFallback, selectionOnly: selectionOnly,
+                                   copy: {
+            guard let pid = info.pid else { return nil }
+            return await ClipboardFallback.copySelectedTextSafely(from: pid, document: waitForDocument)
+        }, cursor: { info.cursorText() })
+        guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == info.pid else { return nil }
+        if selectionOnly || result != nil { return result }
 
-        // Tier 0b: Clipboard Cmd+C fallback (for Electron/WebViews where text is selected but AX doesn't expose it)
-        if settings.enableClipboardFallback {
-            if let copied = await ClipboardFallback.copySelectedTextSafely(), !copied.isEmpty {
-                return ExtractedText(
-                    word: nil,
-                    sentence: nil,
-                    selectedText: copied,
-                    sourceAppName: appName,
-                    sourceBundleId: bundleId,
-                    method: .clipboard
-                )
+        if settings.enableVisionOCR,
+           let (word, sentence) = await VisionOCRFallback.recognizeText(aroundCocoaPoint: cursor),
+           !(word?.isEmpty ?? true) || !(sentence?.isEmpty ?? true) {
+            return ExtractedText(word: word, sentence: sentence, selectedText: nil,
+                                 sourceAppName: info.appName, sourceBundleId: info.bundleId, method: .visionOCR)
+        }
+        return nil
+    }
+
+    /// Browser and PDF selections can span multiple accessibility nodes. A
+    /// cursor hit on one node must never preempt a complete selection.
+    @MainActor
+    static func resolve(_ info: AXTextReader.Inspection, clipboardEnabled: Bool, selectionOnly: Bool = false,
+                        copy: () async -> String?, cursor: () -> ExtractedText?) async -> ExtractedText? {
+        guard !info.isProtected else { return nil }
+        let checkSelection = info.isDocument && clipboardEnabled
+        if checkSelection, let copied = await copy(), !copied.isEmpty {
+            if let ax = info.selectedText, ax.utf16.count > copied.utf16.count,
+               ax.filter({ !$0.isWhitespace }).contains(copied.filter({ !$0.isWhitespace })) {
+                return info.selection(ax, method: .axSelected)
             }
+            return info.selection(copied, method: .clipboard)
         }
-
-        // Tier 2 (Opt-in): Apple Vision OCR around cursor
-        if settings.enableVisionOCR, let pt = cursorPoint {
-            if let (word, sentence) = await VisionOCRFallback.recognizeText(aroundCocoaPoint: pt),
-               !(word?.isEmpty ?? true) || !(sentence?.isEmpty ?? true) {
-                return ExtractedText(
-                    word: word,
-                    sentence: sentence,
-                    selectedText: nil,
-                    sourceAppName: appName,
-                    sourceBundleId: bundleId,
-                    method: .visionOCR
-                )
-            }
+        if let ax = info.selectedText, !ax.isEmpty { return info.selection(ax, method: .axSelected) }
+        if selectionOnly { return nil }
+        if let hit = cursor(), !hit.isEmpty { return hit }
+        if clipboardEnabled && !checkSelection, let text = await copy(), !text.isEmpty {
+            return info.selection(text, method: .clipboard)
         }
-
         return nil
     }
 }

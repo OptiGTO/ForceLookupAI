@@ -104,13 +104,11 @@ public enum ExecutableResolver {
         proc.standardError = FileHandle.nullDevice
         proc.standardInput = FileHandle.nullDevice
 
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
         do {
             try proc.run()
-            let deadline = Date().addingTimeInterval(2.0)
-            while proc.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.02)
-            }
-            if proc.isRunning {
+            if exited.wait(timeout: .now() + 2) == .timedOut {
                 proc.terminate()
                 return nil
             }
@@ -268,6 +266,10 @@ public struct CLIProcessRunner {
         let handle = CLIExecutionHandle()
 
         DispatchQueue.global(qos: .userInitiated).async {
+            guard !handle.isCancelled else {
+                onComplete(.failure(CLIProcessError.cancelled))
+                return
+            }
             guard let executablePath = ExecutableResolver.resolve(profile.executable) else {
                 onComplete(.failure(CLIProcessError.executableNotFound(profile.executable)))
                 return
@@ -328,39 +330,16 @@ public struct CLIProcessRunner {
                 process.standardInput = FileHandle.nullDevice
             }
 
-            let parser = StreamParserFactory.make(for: profile)
+            let output = ProcessOutput(parser: StreamParserFactory.make(for: profile), onEvent: onEvent)
             let stateLock = NSLock()
-            var stderrData = Data()
             var didTimeout = false
             var didFinish = false
 
             let stdoutHandle = stdoutPipe.fileHandleForReading
             let stderrHandle = stderrPipe.fileHandleForReading
 
-            stdoutHandle.readabilityHandler = { fh in
-                let chunk = fh.availableData
-                if chunk.isEmpty {
-                    fh.readabilityHandler = nil
-                    return
-                }
-                stateLock.lock()
-                let events = parser.feed(chunk)
-                stateLock.unlock()
-                for ev in events {
-                    onEvent(ev)
-                }
-            }
-
-            stderrHandle.readabilityHandler = { fh in
-                let chunk = fh.availableData
-                if chunk.isEmpty {
-                    fh.readabilityHandler = nil
-                    return
-                }
-                stateLock.lock()
-                stderrData.append(chunk)
-                stateLock.unlock()
-            }
+            stdoutHandle.readabilityHandler = { output.read($0, isError: false) }
+            stderrHandle.readabilityHandler = { output.read($0, isError: true) }
 
             let timeoutTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
             let timeoutSec = max(5, profile.timeoutSeconds)
@@ -380,27 +359,13 @@ public struct CLIProcessRunner {
                 stdoutHandle.readabilityHandler = nil
                 stderrHandle.readabilityHandler = nil
 
-                // Drain remaining bytes
-                let trailingOut = stdoutHandle.readDataToEndOfFile()
-                let trailingErr = stderrHandle.readDataToEndOfFile()
-
                 stateLock.lock()
                 didFinish = true
-                if !trailingErr.isEmpty { stderrData.append(trailingErr) }
-                var finalEvents: [StreamEvent] = []
-                if !trailingOut.isEmpty {
-                    finalEvents.append(contentsOf: parser.feed(trailingOut))
-                }
-                finalEvents.append(contentsOf: parser.finish())
                 let timedOut = didTimeout
-                let errString = String(data: stderrData, encoding: .utf8) ?? ""
                 stateLock.unlock()
 
+                let errString = output.finish(stdout: stdoutHandle, stderr: stderrHandle)
                 cleanupTemp()
-
-                for ev in finalEvents {
-                    onEvent(ev)
-                }
 
                 if timedOut {
                     onComplete(.failure(CLIProcessError.timedOut(timeoutSec)))
@@ -413,20 +378,22 @@ public struct CLIProcessRunner {
                 }
             }
 
-            handle.attach(process)
-
             do {
+                guard !handle.isCancelled else { throw CLIProcessError.cancelled }
                 try process.run()
+                // Attach after launch so a cancellation racing with run() also stops the child.
+                handle.attach(process)
                 timeoutTimer.resume()
 
                 if let stdinPipe {
-                    if let data = request.renderedPrompt.data(using: .utf8) {
-                        stdinPipe.fileHandleForWriting.write(data)
+                    if !handle.isCancelled {
+                        try? stdinPipe.fileHandleForWriting.write(contentsOf: Data(request.renderedPrompt.utf8))
                     }
                     try? stdinPipe.fileHandleForWriting.close()
                 }
             } catch {
                 timeoutTimer.cancel()
+                timeoutTimer.resume()
                 stdoutHandle.readabilityHandler = nil
                 stderrHandle.readabilityHandler = nil
                 cleanupTemp()
@@ -435,5 +402,66 @@ public struct CLIProcessRunner {
         }
 
         return handle
+    }
+}
+
+// Serialize reading, parsing and delivery with the final drain. Otherwise a fast
+// process can finish between a pipe read and its callback, losing the last delta.
+private final class ProcessOutput: @unchecked Sendable {
+    private let lock = NSLock()
+    private let parser: StreamOutputParser
+    private let onEvent: @Sendable (StreamEvent) -> Void
+    private var finished = false
+    private var errorData = Data()
+
+    init(parser: StreamOutputParser, onEvent: @escaping @Sendable (StreamEvent) -> Void) {
+        self.parser = parser
+        self.onEvent = onEvent
+    }
+
+    func read(_ file: FileHandle, isError: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return }
+        let chunk = file.availableData
+        if chunk.isEmpty {
+            file.readabilityHandler = nil
+        } else {
+            consume(chunk, isError: isError)
+        }
+    }
+
+    private func consume(_ chunk: Data, isError: Bool) {
+        if isError {
+            // The UI shows only the beginning of the CLI error.
+            errorData.append(chunk.prefix(16_384 - errorData.count))
+        } else {
+            parser.feed(chunk).forEach(onEvent)
+        }
+    }
+
+    func finish(stdout: FileHandle, stderr: FileHandle) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        finished = true
+        drain(stdout, isError: false)
+        drain(stderr, isError: true)
+        parser.finish().forEach(onEvent)
+        return String(decoding: errorData, as: UTF8.self)
+    }
+
+    // Read only the bytes available at exit. A grandchild may still hold the
+    // write end of a pipe open after the provider has finished.
+    private func drain(_ file: FileHandle, isError: Bool) {
+        let fd = file.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return }
+        var bytes = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let count = Darwin.read(fd, &bytes, bytes.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return }
+            consume(Data(bytes.prefix(count)), isError: isError)
+        }
     }
 }

@@ -13,6 +13,14 @@ public enum DiagnosticRunner {
             return 0
         case "--list-providers":
             return runListProviders()
+        case "--check-math":
+            guard let formula = TypesetFormula.render(#"e^{j\theta}+\frac{\Omega}{2}"#, display: true),
+                  let data = formula.image.tiffRepresentation, !data.isEmpty else {
+                print("Unable to render the math sample.")
+                return 1
+            }
+            print("Math rendering OK")
+            return 0
         case "--test-provider":
             let providerId = args.count > 1 ? args[1] : ""
             let prompt = args.count > 2 ? args.dropFirst(2).joined(separator: " ") : "Reply with ONLY the word: OK"
@@ -35,6 +43,7 @@ public enum DiagnosticRunner {
           ForceLookupAI --diagnose [--no-suppress] [--option]
                                                          Live Force Click & AX text extraction diagnostics
           ForceLookupAI --list-providers                 List configured CLI providers and resolved paths
+          ForceLookupAI --check-math                     Render a sample equation with the offline fonts
           ForceLookupAI --test-provider <id> [prompt]    Stream-test a configured CLI provider
           ForceLookupAI --help                           Show this help
 

@@ -5,11 +5,13 @@ public final class GlobalHotkey {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private let signature: OSType = 0x464C4149 // 'FLAI'
-    private let hotKeyId: UInt32 = 1
+    private let hotKeyId: UInt32
 
     public var onTrigger: (() -> Void)?
 
-    public init() {}
+    public init(id: UInt32 = 1) {
+        hotKeyId = id
+    }
 
     deinit {
         unregister()
@@ -27,9 +29,14 @@ public final class GlobalHotkey {
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let statusHandler = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return noErr }
+            { _, event, userData in
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
                 let instance = Unmanaged<GlobalHotkey>.fromOpaque(userData).takeUnretainedValue()
+                var received = EventHotKeyID()
+                guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                        EventParamType(typeEventHotKeyID), nil,
+                                        MemoryLayout<EventHotKeyID>.size, nil, &received) == noErr,
+                      instance.matches(received) else { return OSStatus(eventNotHandledErr) }
                 DispatchQueue.main.async {
                     instance.onTrigger?()
                 }
@@ -52,7 +59,12 @@ public final class GlobalHotkey {
             0,
             &hotKeyRef
         )
+        if statusReg != noErr { unregister() }
         return statusReg == noErr
+    }
+
+    func matches(_ id: EventHotKeyID) -> Bool {
+        id.signature == signature && id.id == hotKeyId
     }
 
     public func unregister() {

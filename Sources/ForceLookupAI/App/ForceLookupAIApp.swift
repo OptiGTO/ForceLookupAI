@@ -1,4 +1,5 @@
 import Cocoa
+import Combine
 import SwiftUI
 
 @main
@@ -8,7 +9,7 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
 
     private let settings = AppSettings()
-    private let registry = ProviderRegistry()
+    private let registry = ProviderRegistry(resolveInBackground: true)
     private let diagLogs = DiagnosticLogStore()
     private let settingsUIState = SettingsUIState()
 
@@ -22,20 +23,29 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
     }()
 
     private lazy var panelController = FloatingPanelController(viewModel: viewModel) { [weak self] in
-        self?.openSettingsWindow()
+        self?.openProviderSettings()
     }
 
     private let forceClickTap = ForceClickTap()
     private let globalHotkey = GlobalHotkey()
+    private var isExtracting = false
+    private var inputSafety: InputSafety = .disabled
     private var permissionWatchTimer: Timer?
+    private var recordingObserver: AnyCancellable?
+    private var menuObserver: AnyCancellable?
 
     static func main() {
-        // Handle CLI subcommands (--diagnose, --test-provider, --list-providers, --help)
+        // Handle CLI subcommands before starting the menu bar app.
         if let code = DiagnosticRunner.maybeRunCLICommand(arguments: CommandLine.arguments) {
             exit(code)
         }
 
         let app = NSApplication.shared
+        // Do this before the delegate initializes settings that query TCC.
+        guard !InputSafety.anotherCopyRunning else {
+            print("ForceLookupAI is already running. Skipping duplicate launch.")
+            return
+        }
         let delegate = ForceLookupAIApp()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
@@ -44,10 +54,20 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusBar()
+        menuObserver = settings.$defaultProviderId.combineLatest(registry.$profiles)
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.rebuildStatusMenu() }
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification,
+                     NSWorkspace.didLaunchApplicationNotification,
+                     NSWorkspace.didTerminateApplicationNotification] {
+            center.addObserver(self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
+        }
         setupTriggers()
-        startPermissionWatcher()
 
-        if !AXTextReader.isAccessibilityTrusted(prompt: true) {
+        // Only the explicit Settings button should request system permission.
+        if inputSafety == .waitingForAccess {
             diagLogs.append("Waiting for Accessibility permission — Force Click detection will start automatically once granted.")
             openSettingsWindow()
         } else {
@@ -61,26 +81,53 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         permissionWatchTimer?.invalidate()
         permissionWatchTimer = nil
         forceClickTap.stop()
         globalHotkey.unregister()
     }
 
-    private func startPermissionWatcher() {
+    @objc private func workspaceChanged(_ note: Notification) {
+        guard settings.isEnabled else { return }
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if note.name == NSWorkspace.didActivateApplicationNotification {
+            guard app?.bundleIdentifier == "com.apple.systempreferences" || inputSafety == .systemSettings else { return }
+            checkPermissions(frontmost: app?.bundleIdentifier)
+        } else if app?.bundleIdentifier == Bundle.main.bundleIdentifier {
+            checkPermissions()
+        }
+    }
+
+    private func schedulePermissionCheck() {
         permissionWatchTimer?.invalidate()
-        permissionWatchTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let trusted = AXTextReader.isAccessibilityTrusted(prompt: false)
-                if self.settingsUIState.axTrusted != trusted {
-                    self.settingsUIState.refreshPermissions()
-                }
-                if self.settings.isEnabled && trusted && !self.forceClickTap.isRunning {
-                    self.diagLogs.append("Accessibility granted → starting Force Click event tap automatically")
-                    self.applyTriggerConfig()
-                }
-            }
+        permissionWatchTimer = nil
+        guard settings.isEnabled else { return }
+        // Workspace notifications handle the normal transition. This also
+        // covers external permission changes and disabled or invalidated taps.
+        let interval: TimeInterval = inputSafety == .waitingForAccess ? 1.5 : 3
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkPermissions() }
+        }
+        timer.tolerance = interval * 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        permissionWatchTimer = timer
+    }
+
+    private func currentSafety(frontmost: String? = nil) -> InputSafety {
+        let trusted = AXTextReader.isAccessibilityTrusted()
+        if settingsUIState.axTrusted != trusted { settingsUIState.refreshPermissions() }
+        return .resolve(enabled: settings.isEnabled, hasPeer: InputSafety.anotherCopyRunning,
+                        frontmost: frontmost ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                        trusted: trusted)
+    }
+
+    private func checkPermissions(frontmost: String? = nil) {
+        let next = currentSafety(frontmost: frontmost)
+        if next != inputSafety || (next == .ready && !forceClickTap.isRunning) {
+            applyTriggerConfig(safety: next)
+        } else {
+            schedulePermissionCheck()
         }
     }
 
@@ -104,9 +151,13 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
 
         let activeProviderName = registry.defaultProfile(preferredId: settings.defaultProviderId)?.name ?? lang.t("None", "미설정")
-        let tapState = forceClickTap.isRunning
-            ? lang.t("Active", "감지 중")
-            : lang.t("Waiting (Permission)", "대기(권한 필요)")
+        let tapState: String
+        switch inputSafety {
+        case .systemSettings: tapState = lang.t("Paused in System Settings", "시스템 설정 사용 중 일시중지")
+        case .duplicate: tapState = lang.t("Another copy is running", "다른 사본 실행 중")
+        case .ready: tapState = forceClickTap.isRunning ? lang.t("Active", "감지 중") : lang.t("Retrying", "재시도 중")
+        default: tapState = lang.t("Waiting (Permission)", "대기(권한 필요)")
+        }
         let header = NSMenuItem(
             title: "ForceLookupAI — \(settings.isEnabled ? tapState : lang.t("Paused", "일시중지")) · \(activeProviderName) [\(lang.shortCode)]",
             action: nil,
@@ -205,14 +256,23 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
     private func setupTriggers() {
         forceClickTap.onTrigger = { [weak self] event in
             Task { @MainActor [weak self] in
-                await self?.handleTrigger(.forceClick(cocoaPoint: event.cocoaLocation), sourceLabel: event.source)
+                if let pid = event.selectionOnlyPID {
+                    try? await Task.sleep(for: .milliseconds(45))
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                }
+                await self?.handleTrigger(.forceClick(cocoaPoint: event.cocoaLocation),
+                                          sourceLabel: event.source, selectionOnly: event.selectionOnlyPID != nil)
             }
         }
 
-        forceClickTap.onDiagnostic = { [weak self] diag in
-            Task { @MainActor [weak self] in
-                guard let self, self.diagLogs.isRecording else { return }
-                self.diagLogs.append(
+        recordingObserver = diagLogs.$isRecording.sink { [weak self] recording in
+            guard let self else { return }
+            guard recording else {
+                self.forceClickTap.onDiagnostic = nil
+                return
+            }
+            self.forceClickTap.onDiagnostic = { [weak self] diag in
+                self?.diagLogs.recordEvent(
                     "type=\(diag.rawType) \(diag.description) suppressed=\(diag.suppressed) triggered=\(diag.triggered)"
                 )
             }
@@ -227,7 +287,12 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
         applyTriggerConfig()
     }
 
-    private func applyTriggerConfig() {
+    private func applyTriggerConfig(safety: InputSafety? = nil) {
+        let next = safety ?? currentSafety()
+        if next != inputSafety {
+            diagLogs.append("Input state: \(inputSafety.rawValue) -> \(next.rawValue)")
+            inputSafety = next
+        }
         forceClickTap.updateConfig(ForceClickConfig(
             enabled: settings.isEnabled,
             triggerMode: settings.triggerMode,
@@ -237,7 +302,7 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
             excludedBundleIDs: Set(settings.excludedBundleIDs)
         ))
 
-        if settings.isEnabled {
+        if inputSafety == .ready {
             if !forceClickTap.isRunning {
                 let started = forceClickTap.start()
                 diagLogs.tapRunning = started
@@ -266,10 +331,14 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
 
         settingsWindow?.title = settings.language.t("ForceLookupAI Settings", "ForceLookupAI 설정")
         rebuildStatusMenu()
+        schedulePermissionCheck()
     }
 
-    private func handleTrigger(_ trigger: TriggerSourceKind, sourceLabel: String) async {
-        guard settings.isEnabled else { return }
+    private func handleTrigger(_ trigger: TriggerSourceKind, sourceLabel: String, selectionOnly: Bool = false) async {
+        guard inputSafety == .ready, !isExtracting, currentSafety() == .ready else { return }
+        isExtracting = true
+        defer { isExtracting = false }
+        let sourcePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
         let anchorPoint: CGPoint
         switch trigger {
@@ -277,13 +346,15 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
         case .globalHotkey, .menuBar: anchorPoint = NSEvent.mouseLocation
         }
 
-        let extracted = await TextExtractor.extract(trigger: trigger, settings: settings)
+        let extracted = await TextExtractor.extract(trigger: trigger, settings: settings, selectionOnly: selectionOnly)
+        guard inputSafety == .ready, currentSafety() == .ready, sourcePID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              !selectionOnly || extracted?.selectedText != nil else { return }
 
         if diagLogs.isRecording {
             if let ex = extracted {
-                diagLogs.append("Extracted [\(sourceLabel) / \(ex.method.displayName(for: .en))] word=\(ex.word ?? "-") sentence=\(ex.sentence?.prefix(60) ?? "-") sel=\(ex.selectedText?.prefix(60) ?? "-")")
+                diagLogs.recordEvent("Extracted [\(sourceLabel) / \(ex.method.displayName(for: .en))] word=\(ex.word ?? "-") sentence=\(ex.sentence?.prefix(60) ?? "-") sel=\(ex.selectedText?.prefix(60) ?? "-")")
             } else {
-                diagLogs.append("Extraction failed [\(sourceLabel)] — no text found")
+                diagLogs.recordEvent("Extraction failed [\(sourceLabel)] — no text found")
             }
         }
 
@@ -330,7 +401,6 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
     @objc private func selectDefaultProvider(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String {
             settings.defaultProviderId = id
-            rebuildStatusMenu()
         }
     }
 
@@ -346,6 +416,14 @@ final class ForceLookupAIApp: NSObject, NSApplicationDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    private func openProviderSettings() {
+        settingsUIState.selectedTab = 1
+        if let provider = viewModel.activeProvider, settingsUIState.selectedProviderId != provider.id {
+            settingsUIState.selectProvider(provider)
+        }
+        openSettingsWindow()
     }
 
     @objc private func openSettingsWindow() {

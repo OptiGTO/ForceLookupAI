@@ -23,8 +23,12 @@ public final class ProviderRegistry: ObservableObject {
         configDirectoryURL.appendingPathComponent("providers.json")
     }
 
-    public init() {
-        load()
+    init(profiles: [ProviderProfile]) {
+        self.profiles = profiles
+    }
+
+    public init(resolveInBackground: Bool = false) {
+        load(resolveInBackground: resolveInBackground)
     }
 
     public var enabledProfiles: [ProviderProfile] {
@@ -39,17 +43,27 @@ public final class ProviderRegistry: ObservableObject {
         if let preferred = enabledProfiles.first(where: { $0.id == preferredId }) {
             return preferred
         }
-        return enabledProfiles.first ?? profiles.first
+        return enabledProfiles.first
     }
 
-    public func load() {
+    public func load(resolveInBackground: Bool = false) {
         let url = Self.configFileURL
         if FileManager.default.fileExists(atPath: url.path),
            let data = try? Data(contentsOf: url),
            let decoded = try? JSONDecoder().decode([ProviderProfile].self, from: data),
            !decoded.isEmpty {
             self.profiles = decoded
-            refreshResolvedPaths()
+            if resolveInBackground {
+                Task { [weak self] in
+                    let paths = await Task.detached(priority: .utility) {
+                        Self.resolvePaths(for: decoded)
+                    }.value
+                    guard let self, self.profiles == decoded else { return }
+                    self.resolvedPaths = paths
+                }
+            } else {
+                refreshResolvedPaths()
+            }
             return
         }
 
@@ -81,13 +95,17 @@ public final class ProviderRegistry: ObservableObject {
     }
 
     public func refreshResolvedPaths() {
+        resolvedPaths = Self.resolvePaths(for: profiles)
+    }
+
+    nonisolated private static func resolvePaths(for profiles: [ProviderProfile]) -> [String: String] {
         var map: [String: String] = [:]
         for p in profiles {
             if let path = ExecutableResolver.resolve(p.executable) {
                 map[p.id] = path
             }
         }
-        self.resolvedPaths = map
+        return map
     }
 
     public func addFromTemplate(_ template: ProviderTemplate) -> ProviderProfile {

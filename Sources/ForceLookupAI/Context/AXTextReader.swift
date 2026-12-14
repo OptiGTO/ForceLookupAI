@@ -116,79 +116,121 @@ public enum AXTextReader {
         preferSelectionOverCursor: Bool,
         enableChromiumAX: Bool
     ) -> ExtractedText? {
-        guard isAccessibilityTrusted(prompt: false) else { return nil }
+        let info = inspect(atCocoaPoint: cocoaPoint, preferSelection: preferSelectionOverCursor,
+                           enableChromiumAX: enableChromiumAX)
+        if let text = info.selectedText { return info.selection(text, method: .axSelected) }
+        return info.cursorText()
+    }
 
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let appName = frontApp?.localizedName
-        let bundleId = frontApp?.bundleIdentifier
+    struct Inspection {
+        var appName: String?
+        var bundleId: String?
+        var pid: pid_t?
+        var point: CGPoint?
+        var hit: AXUIElement?
+        var isDocument = false
+        var isProtected = false
+        var selectedText: String?
 
-        if enableChromiumAX, let pid = frontApp?.processIdentifier, let bid = bundleId {
-            maybeEnableEnhancedAX(pid: pid, bundleId: bid)
+        func selection(_ text: String, method: ExtractionMethod) -> ExtractedText {
+            ExtractedText(word: nil, sentence: nil, selectedText: text,
+                          sourceAppName: appName, sourceBundleId: bundleId, method: method)
         }
 
-        let axPoint = cocoaPoint.map(cocoaToAXPoint)
+        // Delay cursor lookup until the selection paths have finished. It can be
+        // expensive, and a successful single-word hit says nothing about selection.
+        func cursorText() -> ExtractedText? {
+            guard !isProtected, let element = hit, let point else { return nil }
+            if let (word, sentence) = readWordAndSentenceWithAncestors(element: element, at: point),
+               word != nil || sentence != nil {
+                return ExtractedText(word: word, sentence: sentence, selectedText: nil,
+                                     sourceAppName: appName, sourceBundleId: bundleId, method: .axCursorWordSentence)
+            }
+            guard let text = readElementFallbackText(element: element), !text.isEmpty else { return nil }
+            return ExtractedText(word: text.count <= 40 ? text : nil, sentence: text, selectedText: nil,
+                                 sourceAppName: appName, sourceBundleId: bundleId, method: .axElementValue)
+        }
+    }
 
-        // 1. Check focused element selected text first
-        if let selected = readSelectedText(nearAXPoint: preferSelectionOverCursor ? nil : axPoint) {
-            return ExtractedText(
-                word: nil,
-                sentence: nil,
-                selectedText: selected,
-                sourceAppName: appName,
-                sourceBundleId: bundleId,
-                method: .axSelected
-            )
+    static func isDocumentApp(_ bundle: String?) -> Bool {
+        guard let id = bundle?.lowercased() else { return false }
+        return id.hasPrefix("com.apple.safari") || id.hasPrefix("com.google.chrome")
+            || id.hasPrefix("com.microsoft.edgemac") || id.hasPrefix("org.mozilla.firefox")
+            || id.hasPrefix("com.brave.browser") || id.hasPrefix("com.adobe.acrobat")
+            || id.hasPrefix("com.adobe.reader") || id.contains("pdf")
+            || ["com.apple.preview", "net.sourceforge.skim-app.skim", "company.thebrowser.browser",
+                "company.thebrowser.dia", "com.vivaldi.vivaldi", "org.chromium.chromium",
+                "com.openai.chat", "com.openai.atlas", "com.operasoftware.opera",
+                "com.naver.whale", "com.kagi.kagimacos"].contains(id)
+    }
+
+    static func inspect(atCocoaPoint cocoaPoint: CGPoint?, preferSelection: Bool,
+                        enableChromiumAX: Bool) -> Inspection {
+        let front = NSWorkspace.shared.frontmostApplication
+        var info = Inspection(appName: front?.localizedName, bundleId: front?.bundleIdentifier,
+                              pid: front?.processIdentifier, point: cocoaPoint.map(cocoaToAXPoint),
+                              isDocument: isDocumentApp(front?.bundleIdentifier))
+        guard isAccessibilityTrusted() else { return info }
+        if enableChromiumAX, let pid = info.pid, let id = info.bundleId {
+            maybeEnableEnhancedAX(pid: pid, bundleId: id)
         }
 
-        // 2. If we have a cursor point, perform hit-test for word + surrounding sentence
-        if let point = axPoint {
-            let systemWide = AXUIElementCreateSystemWide()
-            var hitRef: AXUIElement?
-            let err = AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef)
-            if err == .success, let element = hitRef {
-                if isSecureField(element) {
-                    return nil
-                }
-
-                // Enable enhanced AX on hit element's owning app too (even if not frontmost)
-                if enableChromiumAX {
-                    var hitPid: pid_t = 0
-                    if AXUIElementGetPid(element, &hitPid) == .success {
-                        if let app = NSRunningApplication(processIdentifier: hitPid),
-                           let hitBid = app.bundleIdentifier {
-                            maybeEnableEnhancedAX(pid: hitPid, bundleId: hitBid)
-                        }
-                    }
-                }
-
-                if let (word, sentence) = readWordAndSentenceWithAncestors(element: element, at: point) {
-                    return ExtractedText(
-                        word: word,
-                        sentence: sentence,
-                        selectedText: nil,
-                        sourceAppName: appName,
-                        sourceBundleId: bundleId,
-                        method: .axCursorWordSentence
-                    )
-                }
-
-                if let fallbackText = readElementFallbackText(element: element) {
-                    let trimmed = fallbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        return ExtractedText(
-                            word: trimmed.count <= 40 ? trimmed : nil,
-                            sentence: trimmed,
-                            selectedText: nil,
-                            sourceAppName: appName,
-                            sourceBundleId: bundleId,
-                            method: .axElementValue
-                        )
-                    }
+        let system = AXUIElementCreateSystemWide()
+        let focused = elementAttribute(system, kAXFocusedUIElementAttribute)
+        if let point = info.point {
+            var hit: AXUIElement?
+            if AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+               let hit {
+                info.hit = hit
+                var pid: pid_t = 0
+                if enableChromiumAX, AXUIElementGetPid(hit, &pid) == .success, pid != info.pid,
+                   let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
+                    maybeEnableEnhancedAX(pid: pid, bundleId: id)
                 }
             }
         }
+        // A hotkey refers to the focused document, even if the pointer
+        // is parked over a different application.
+        var roots = [focused].compactMap { $0 }
+        if let hit = info.hit {
+            var owner: pid_t = 0
+            if !preferSelection || (AXUIElementGetPid(hit, &owner) == .success && owner == info.pid) {
+                roots.append(hit)
+            }
+        }
+        if roots.contains(where: isSecureField) {
+            info.isProtected = true
+            return info
+        }
 
-        return nil
+        // In WebKit and PDF views the focused node, the text under the pointer
+        // and the owner of the complete selection are often different nodes.
+        var visited = Set<AXUIElement>()
+        for root in roots {
+            var current: AXUIElement? = root
+            for _ in 0..<8 {
+                guard let node = current, visited.insert(node).inserted else { break }
+                let role = copyStringAttribute(node, kAXRoleAttribute) ?? ""
+                if role == kAXApplicationRole || role == kAXWindowRole { break }
+                if role == "AXWebArea" || role.hasPrefix("AXPDF") { info.isDocument = true }
+                if isSecureField(node) {
+                    info.isProtected = true
+                    info.selectedText = nil
+                    return info
+                }
+                // A PDF/web selection can span pages and bounds may describe
+                // only the first line. Keep the proximity check for native fields.
+                let checkPoint = preferSelection || (info.isDocument && role != kAXTextFieldRole) ? nil : info.point
+                if let text = readSelection(node, near: checkPoint),
+                   info.selectedText == nil || text.utf16.count > (info.selectedText?.utf16.count ?? 0) {
+                    info.selectedText = text
+                }
+                if !info.isDocument && info.selectedText != nil { return info }
+                if role == "AXWebArea" { break }
+                current = elementAttribute(node, kAXParentAttribute)
+            }
+        }
+        return info
     }
 
     private static func maybeEnableEnhancedAX(pid: pid_t, bundleId: String) {
@@ -205,47 +247,68 @@ public enum AXTextReader {
         return false
     }
 
-    private static func readSelectedText(nearAXPoint point: CGPoint?) -> String? {
-        let systemWide = AXUIElementCreateSystemWide()
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef else {
-            return nil
+    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success else { return nil }
+        return result
+    }
+
+    private static func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+        guard let result = attribute(element, name), CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
+        return (result as! AXUIElement)
+    }
+
+    private static func parameterized(_ element: AXUIElement, _ name: String, _ value: CFTypeRef) -> CFTypeRef? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, name as CFString, value, &result) == .success else { return nil }
+        return result
+    }
+
+    private static func readSelection(_ node: AXUIElement, near point: CGPoint?) -> String? {
+        var best = ""
+        func consider(_ value: String?) {
+            guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  text.utf16.count > best.utf16.count else { return }
+            best = text
         }
-        let focusedElement = focused as! AXUIElement
-
-        if isSecureField(focusedElement) { return nil }
-
-        guard let selected = copyStringAttribute(focusedElement, kAXSelectedTextAttribute)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !selected.isEmpty else {
-            return nil
+        let direct = copyStringAttribute(node, kAXSelectedTextAttribute)
+        let single = attribute(node, kAXSelectedTextRangeAttribute)
+        if let point, let single,
+           let bounds = parameterized(node, kAXBoundsForRangeParameterizedAttribute, single),
+           CFGetTypeID(bounds) == AXValueGetTypeID() {
+            var rect = CGRect.zero
+            if AXValueGetValue(bounds as! AXValue, .cgRect, &rect), !rect.isEmpty,
+               !rect.insetBy(dx: -48, dy: -48).contains(point) { return nil }
         }
+        consider(direct)
 
-        // If triggered via cursor (Force Click), check whether cursor is near the selected range
-        if let pt = point {
-            var rangeRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(focusedElement, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-               let rangeVal = rangeRef {
-                var boundsRef: CFTypeRef?
-                if AXUIElementCopyParameterizedAttributeValue(
-                    focusedElement,
-                    kAXBoundsForRangeParameterizedAttribute as CFString,
-                    rangeVal,
-                    &boundsRef
-                ) == .success, let boundsVal = boundsRef {
-                    var rect = CGRect.zero
-                    if AXValueGetValue(boundsVal as! AXValue, .cgRect, &rect), !rect.isEmpty {
-                        let expanded = rect.insetBy(dx: -48, dy: -48)
-                        if !expanded.contains(pt) {
-                            return nil
-                        }
-                    }
-                }
+        // Some PDF readers expose separate selected ranges per line or page.
+        let values = attribute(node, kAXSelectedTextRangesAttribute) as? [AnyObject] ?? []
+        var ranges = values.compactMap { item -> AXValue? in
+            guard CFGetTypeID(item) == AXValueGetTypeID() else { return nil }
+            return (item as! AXValue)
+        }
+        if ranges.isEmpty, let single, CFGetTypeID(single) == AXValueGetTypeID() {
+            ranges = [single as! AXValue]
+        }
+        var pieces: [String] = []
+        for value in ranges {
+            var range = CFRange()
+            guard AXValueGetValue(value, .cfRange, &range), range.location >= 0, range.length > 0 else { continue }
+            if let text = parameterized(node, kAXStringForRangeParameterizedAttribute, value) as? String {
+                pieces.append(text)
+            } else if let rich = parameterized(node, kAXAttributedStringForRangeParameterizedAttribute, value) as? NSAttributedString {
+                pieces.append(rich.string)
             }
         }
+        consider(pieces.joined(separator: "\n"))
 
-        return selected
+        // WebKit exposes a document-wide marker range even when AXSelectedText
+        // on the focused static-text element contains only one paragraph.
+        if let markers = attribute(node, "AXSelectedTextMarkerRange") {
+            consider(parameterized(node, "AXStringForTextMarkerRange", markers) as? String)
+        }
+        return best.isEmpty ? nil : best
     }
 
     private static func readWordAndSentenceWithAncestors(element: AXUIElement, at point: CGPoint) -> (String?, String?)? {
@@ -253,10 +316,10 @@ public enum AXTextReader {
             return direct
         }
         // In Safari / Chrome / WebKit, AXLink or inline wrappers often delegate range lookup to a child AXStaticText or parent
-        var childrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+        var childrenRef: CFArray?
+        if AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, 6, &childrenRef) == .success,
            let children = childrenRef as? [AXUIElement] {
-            for child in children.prefix(6) {
+            for child in children {
                 if let res = readWordAndSentence(element: child, at: point) {
                     return res
                 }
